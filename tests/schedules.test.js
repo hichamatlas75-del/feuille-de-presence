@@ -452,3 +452,49 @@ describe('7. Réintégration et Validation EL GOURRAMY SOUAD (MENAGE, début le 
     assert.equal(active11[0].prenom, 'SOUAD');
   });
 });
+
+describe('8. Extraction des Horaires Spécifiques Google Sheet (Shifts Samedi/Dimanche à 10H, Continu)', () => {
+
+  const empAziz     = { nom: 'ALAOUI', prenom: 'LAZIZ',     poste: 'SERVICE' };
+  const empYouness  = { nom: 'MOHSINE', prenom: 'YOUNESS',   poste: 'SERVICE' };
+  const empYoussef  = { nom: 'HIDARA', prenom: 'YOUSSEF',   poste: 'SERVICE' };
+  const empMohamed  = { nom: 'HATTAF', prenom: 'MOHAMMED',  poste: 'SERVICE' };
+  const empZakaria  = { nom: 'KAFOUNI', prenom: 'ZAKARIAE',  poste: 'SERVICE' };
+
+  it('détecte l\'heure 10:00 pour Aziz sur le shift continu du Dimanche 22 Novembre', () => {
+    const matinStr = 'youssef (SAL1), youssef (TER3), mohamed (TER1), mohamed (TER2), youness (SAL2 - 10H), youness (LOG - 10H), aziz (DEB - 10H)';
+    const soirStr  = 'zakaria (SAL1), zakaria (TER3), youness (TER1 - 10H), youness (TER2 - 10H), aziz (SAL2 - 10H), aziz (LOG - 10H)';
+
+    const hMatin = ctx.extractCustomHourFromSheetString(matinStr, empAziz);
+    const hSoir  = ctx.extractCustomHourFromSheetString(soirStr, empAziz);
+
+    assert.equal(hMatin, '10:00');
+    assert.equal(hSoir, '10:00');
+  });
+
+  it('détecte l\'heure 10:00 pour Youness et conserve le matin standard pour Youssef et Mohamed', () => {
+    const matinStr = 'youssef (SAL1), youssef (TER3), mohamed (TER1), mohamed (TER2), youness (SAL2 - 10H), youness (LOG - 10H), aziz (DEB - 10H)';
+
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empYouness), '10:00');
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empYoussef), null, 'Youssef est en matin standard');
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empMohamed), null, 'Mohamed est en matin standard');
+  });
+
+  it('détecte l\'heure 10:00 pour Zakaria sur le Samedi 21 Novembre', () => {
+    const matinStr = 'youness (SAL1), youness (TER3), aziz (TER1), aziz (TER2), zakaria (SAL2 - 10H), zakaria (LOG - 10H)';
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empZakaria), '10:00');
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empAziz), null, 'Aziz est en matin standard ce samedi');
+    assert.equal(ctx.extractCustomHourFromSheetString(matinStr, empYouness), null, 'Youness est en matin standard ce samedi');
+  });
+
+  it('supporte les variantes d\'écriture (10h, 10:00, 10 H, 10h30) et ignore les affectations sans heure', () => {
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (10h)', empAziz), '10:00');
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (10:00)', empAziz), '10:00');
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (10 H)', empAziz), '10:00');
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (10h30)', empAziz), '10:30');
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (DEB)', empAziz), null);
+    assert.equal(ctx.extractCustomHourFromSheetString('aziz (SAL1)', empAziz), null);
+    assert.equal(ctx.extractCustomHourFromSheetString('-', empAziz), null);
+    assert.equal(ctx.extractCustomHourFromSheetString('', empAziz), null);
+  });
+});

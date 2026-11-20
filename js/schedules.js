@@ -524,6 +524,39 @@ function isStaffInSheetShift(shiftStr, emp) {
   return false;
 }
 
+/**
+ * Extrait une heure spécifique (ex: 10H, 10h, 10:00, 10H30) associée à un collaborateur dans une cellule de planning Google Sheets.
+ * Utilisé notamment pour les shifts continus du week-end (samedi/dimanche) au service (ex: "aziz (DEB - 10H)", "youness (SAL2 - 10H)").
+ */
+function extractCustomHourFromSheetString(str, emp) {
+  if (!str || !emp) return null;
+  const parts = str.split(/[,;\n]/).map(p => p.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (!isStaffInSheetShift(part, emp)) continue;
+
+    // Isoler le contenu de la parenthèse si présent (ex: "(SAL2 - 10H)" ou "(10H)")
+    const mParen = part.match(/\(([^)]+)\)/);
+    const searchTarget = mParen ? mParen[1] : part;
+
+    // 1. Format HH:MM (ex: 10:00, 09:30, 12:00)
+    const mColon = searchTarget.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+    if (mColon) {
+      const hh = String(mColon[1]).padStart(2, "0");
+      const mm = String(mColon[2]);
+      return `${hh}:${mm}`;
+    }
+
+    // 2. Format 10H, 10h, 10H30, 10 h (ex: "SAL2 - 10H", "DEB - 10H", "10H")
+    const mH = searchTarget.match(/\b([01]?\d|2[0-3])\s*[hH](?:([0-5]\d))?\b/);
+    if (mH) {
+      const hh = String(mH[1]).padStart(2, "0");
+      const mm = mH[2] ? String(mH[2]) : "00";
+      return `${hh}:${mm}`;
+    }
+  }
+  return null;
+}
+
 // ─── RÉSOLUTION UNIFIÉE DU PLANNING & CALCUL DES RETARDS (DRY) ───
 /**
  * Calcule l'état complet d'un employé pour une date donnée :

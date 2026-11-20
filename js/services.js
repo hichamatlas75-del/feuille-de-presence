@@ -1089,7 +1089,10 @@ async function applySheetPlanningForPoste(poste, sheetUrl, dateISO) {
       const inSoir  = isStaffInSheetShift(soirStr, emp);
 
       if (inMatin || inSoir) {
-        updates[`presences/${dateISO}/${id}/hP`] = (inMatin ? morningHour : SHIFT_H_SOIR);
+        const customHour = (typeof extractCustomHourFromSheetString === "function")
+          ? (extractCustomHourFromSheetString(matinStr, emp) || extractCustomHourFromSheetString(soirStr, emp))
+          : null;
+        updates[`presences/${dateISO}/${id}/hP`] = customHour || (inMatin ? morningHour : SHIFT_H_SOIR);
         updates[`presences/${dateISO}/${id}/off`] = false;
       } else {
         updates[`presences/${dateISO}/${id}/off`] = true;
@@ -1175,7 +1178,10 @@ async function applySheetPlanningForPosteWeek(poste, sheetUrl, dateISO) {
         const inSoir  = isStaffInSheetShift(soirStr, emp);
 
         if (inMatin || inSoir) {
-          updates[`presences/${iso}/${id}/hP`] = (inMatin ? morningHour : SHIFT_H_SOIR);
+          const customHour = (typeof extractCustomHourFromSheetString === "function")
+            ? (extractCustomHourFromSheetString(matinStr, emp) || extractCustomHourFromSheetString(soirStr, emp))
+            : null;
+          updates[`presences/${iso}/${id}/hP`] = customHour || (inMatin ? morningHour : SHIFT_H_SOIR);
           updates[`presences/${iso}/${id}/off`] = false;
         } else {
           updates[`presences/${iso}/${id}/off`] = true;
