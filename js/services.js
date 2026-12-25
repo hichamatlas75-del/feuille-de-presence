@@ -16,7 +16,7 @@ function uiExportMsg(text, ok = true) {
   el.classList.remove("hidden");
   el.style.color = ok ? "#64748b" : "#b91c1c";
   clearTimeout(uiExportMsg._t);
-  uiExportMsg._t = setTimeout(() => el.classList.add("hidden"), 1800);
+  uiExportMsg._t = setTimeout(() => el.classList.add("hidden"), ok ? 1800 : 7000);
 }
 
 function buildQuery(params) {
@@ -213,6 +213,24 @@ function findEmpRecord(map, emp) {
   return null;
 }
 
+// Toutes les clés d'une table correspondant à l'employé (clé exacte + variantes d'écriture)
+function findEmpKeys(map, emp, id) {
+  if (!map || typeof map !== "object") return [];
+  return Object.keys(map).filter(k => k === id || (emp && findEmpRecord({ [k]: true }, emp)));
+}
+
+// Efface l'arrivée (hA) hors de presences/ : punches/ et ancien nœud racine/date.
+// Sans cela, l'arrivée réapparaît dans la fusion alors que la personne est déclarée OUT.
+function clearEmployeePunch(id, emp, date) {
+  const jobs = [];
+  const punchKeys = new Set([id, ...findEmpKeys(typeof punchesCache !== "undefined" ? punchesCache : null, emp, id)]);
+  punchKeys.forEach(k => jobs.push(database.ref('punches/' + date + '/' + k).remove()));
+  findEmpKeys(typeof rootPunchesCache !== "undefined" ? rootPunchesCache : null, emp, id).forEach(k => {
+    jobs.push(database.ref(date + '/' + k).update({ hA: null, retard: null, retardMin: null }));
+  });
+  return Promise.all(jobs);
+}
+
 async function fetchRole(uid) {
   const snap = await database.ref("users/" + uid).once("value");
   return snap.val() || null;
@@ -307,11 +325,18 @@ async function upd(id, f, v) {
       payload.retard = null;
       payload.retardMin = null;
       payload.on = false;
-      await removeEmployeeMotif(id, date);
     }
 
     try {
-      await ref.update(payload);
+      // Présence et pointage sont écrits ensemble : le gérant ne doit pas garder un hA sur un OUT
+      const writes = [ref.update(payload)];
+      if (val === true) {
+        const punchCleared = clearEmployeePunch(id, emp, date);
+        // L'équipe n'a pas forcément le droit d'écrire dans punches/ : l'OUT reste valable
+        writes.push(isGerant() ? punchCleared : punchCleared.catch(() => {}));
+      }
+      await Promise.all(writes);
+      if (val === true) await removeEmployeeMotif(id, date);
 
       const cur = latestDataCache[id] || {};
       schedulePresenceExport(id, name, date, {
@@ -340,12 +365,22 @@ async function upd(id, f, v) {
     const ref = database.ref('presences/' + date + '/' + id);
 
     try {
-      await ref.update({ hP: hp || null });
-
       const cur = latestDataCache[id] || {};
       const hA = normalizeHHMM(cur.hA || "");
       const lm = lateMinutes(hp, hA, id, date);
       const isLate = (lm !== null && lm > 0);
+
+      // Le retard enregistré doit suivre la nouvelle heure prévue, dans presences/ et punches/
+      const late = hA ? { retard: isLate, retardMin: lm || 0 } : {};
+      const writes = [ref.update({ hP: hp || null, ...late })];
+      if (hA && isGerant() && typeof punchesCache === "object" && punchesCache) {
+        findEmpKeys(punchesCache, emp, id).forEach(k => {
+          if (punchesCache[k] && punchesCache[k].hA) {
+            writes.push(database.ref('punches/' + date + '/' + k).update(late));
+          }
+        });
+      }
+      await Promise.all(writes);
 
       // Si l'employé n'est plus en retard après modification de hP (hA <= hP), suppression du motif
       if (!isLate || !hA) {
@@ -390,8 +425,7 @@ async function upd(id, f, v) {
         if (isLate && existingMotif) {
           payloadPunch.motif = existingMotif;
         }
-        if (hA) await refPunch.set(payloadPunch);
-        else await refPunch.remove();
+        const punchWrite = hA ? refPunch.set(payloadPunch) : refPunch.remove();
 
         const refPres = database.ref('presences/' + selectedDate + '/' + id);
         const payloadPres = hA ? {
@@ -410,7 +444,7 @@ async function upd(id, f, v) {
           lastEditAt: now,
           lastEditByAdmin: true
         };
-        await refPres.update(payloadPres);
+        await Promise.all([punchWrite, refPres.update(payloadPres)]);
 
         // Si l'employé n'est pas en retard (ex: hA modifié à l'heure hP ou plus tôt, ou hA effacé),
         // suppression immédiate du motif de retard dans Firebase et les caches locaux
@@ -540,6 +574,190 @@ async function markAllPendingAsOff(dateISO) {
   }
 }
 
+// ─── APPLICATION SÉCURISÉE DES PLANNINGS (jour & semaine) ───
+function getWeekDates(dateISO) {
+  const [yy, mm, dd] = dateISO.split('-').map(Number);
+  const cur = new Date(Date.UTC(yy, mm - 1, dd));
+  const dow = cur.getUTCDay();
+  cur.setUTCDate(cur.getUTCDate() + (dow === 0 ? -6 : 1 - dow));
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(cur);
+    d.setUTCDate(cur.getUTCDate() + i);
+    return d.toISOString().slice(0, 10);
+  });
+}
+
+/**
+ * Décide, pour un collaborateur et une date, ce que le planning a le droit d'écrire.
+ * Toujours conservés : arrêt maladie, arrivée réelle, OUT saisi à la main (on === false),
+ * et, en mode semaine, tout ce qui est déjà saisi sur un jour passé.
+ * Retour : { status: "apply" | "same" | "kept", reason, updates, replaced }
+ */
+function planOneEntry({ iso, emp, plan, pres, punch, today, isWeek, isMenage, gerant, now }) {
+  const id = empId(emp);
+  const p = pres || {};
+  const pu = punch || {};
+  const base = `presences/${iso}/${id}`;
+  const curHP = normalizeHHMM(p.hP || pu.hP || "");
+  const curHA = normalizeHHMM(pu.hA || p.hA || "");
+  const isOut = p.off === true;
+  const planHP = plan.off ? "" : normalizeHHMM(plan.hP);
+  const kept = reason => ({ status: "kept", reason, updates: {}, replaced: false });
+  const same = { status: "same", reason: "", updates: {}, replaced: false };
+
+  if (isExplicitMaladie({ ...p, ...pu }) || isExplicitMaladie(p)) return kept("arrêt maladie");
+  if (!plan.off && !planHP) return same;
+
+  // Ménage : une arrivée égale à l'heure prévue vient du pointage automatique, pas d'une saisie
+  const realArrival = !!curHA && !(isMenage && curHA === curHP);
+  const isPast = isWeek && iso < today;
+
+  if (plan.off) {
+    if (isOut && !curHA) return same;
+    if (realArrival) return kept("arrivée déjà saisie");
+    if (isPast && (curHP || curHA)) return kept("jour passé déjà rempli");
+    const updates = { [`${base}/off`]: true, [`${base}/hP`]: null };
+    if (p.on === false) updates[`${base}/on`] = null;
+    if (isMenage) {
+      ["hA", "retard", "retardMin", "timestamp"].forEach(f => { updates[`${base}/${f}`] = null; });
+      updates[`${base}/lastEditAt`] = now;
+      updates[`${base}/lastEditByAdmin`] = gerant;
+      if (gerant) updates[`punches/${iso}/${id}`] = null;
+    }
+    return { status: "apply", reason: "", updates, replaced: !!curHP };
+  }
+
+  if (isOut) {
+    if (p.on === false) return kept("OUT saisi à la main");
+    if (isPast) return kept("jour passé déjà rempli");
+  }
+
+  if (isMenage) {
+    if (curHA === planHP && !isOut) return same;
+    if (realArrival) return kept("arrivée déjà saisie");
+    if (isPast && curHA) return kept("jour passé déjà rempli");
+    const updates = {
+      [`${base}/off`]: false,
+      [`${base}/hA`]: planHP,
+      [`${base}/hP`]: planHP,
+      [`${base}/retard`]: false,
+      [`${base}/retardMin`]: 0,
+      [`${base}/timestamp`]: now,
+      [`${base}/lastEditAt`]: now,
+      [`${base}/lastEditByAdmin`]: gerant
+    };
+    if (gerant) {
+      updates[`punches/${iso}/${id}`] = { empKey: id, hA: planHP, retard: false, retardMin: 0, timestamp: now };
+    }
+    return { status: "apply", reason: "", updates, replaced: isOut || !!curHA };
+  }
+
+  if (curHP === planHP && !isOut) return same;
+  if (isPast && curHP) return kept("jour passé déjà rempli");
+  const updates = { [`${base}/hP`]: planHP, [`${base}/off`]: false };
+  if (curHA) {
+    const lm = lateMinutes(planHP, curHA, id, iso) || 0;
+    updates[`${base}/retard`] = lm > 0;
+    updates[`${base}/retardMin`] = lm;
+    if (gerant && pu.hA && pu.__key) {
+      updates[`punches/${iso}/${pu.__key}/retard`] = lm > 0;
+      updates[`punches/${iso}/${pu.__key}/retardMin`] = lm;
+    }
+  }
+  return { status: "apply", reason: "", updates, replaced: isOut || !!curHP };
+}
+
+/**
+ * Lit l'existant, calcule les changements, demande confirmation, puis écrit en une fois.
+ * entries : [{ iso, emp, plan: { off, hP } }]
+ * Retour : liste des entrées écrites, ou null si annulé.
+ */
+async function applyPlanEntries({ label, entries, isWeek, isMenage = false, notes = [] }) {
+  const gerant = isGerant();
+  const today = getMarocDate();
+  const now = Date.now();
+  const dates = [...new Set(entries.map(e => e.iso))];
+  const current = {};
+
+  // Si la lecture échoue, on n'écrit rien : impossible de savoir ce qui serait écrasé
+  await Promise.all(dates.map(async iso => {
+    const [pres, punches, root] = await Promise.all([
+      database.ref('presences/' + iso).once('value').then(s => s.val() || {}),
+      gerant ? database.ref('punches/' + iso).once('value').then(s => s.val() || {}) : {},
+      gerant ? database.ref(iso).once('value').then(s => s.val() || {}).catch(() => ({})) : {}
+    ]);
+    current[iso] = { pres, punches, root };
+  }));
+
+  const updates = {};
+  const applied = [];
+  const kept = [];
+  let replaced = 0;
+
+  entries.forEach(({ iso, emp, plan }) => {
+    const id = empId(emp);
+    const { pres, punches, root } = current[iso];
+    const punchKey = findEmpKeys(punches, emp, id)[0];
+    const punch = { ...(punches[punchKey] || {}), ...(findEmpRecord(root, emp) || {}) };
+    if (punchKey && punches[punchKey].hA) punch.__key = punchKey;
+    const res = planOneEntry({
+      iso, emp, plan, punch, today, isWeek, isMenage, gerant, now,
+      pres: findEmpRecord(pres, emp) || {}
+    });
+    if (res.status === "kept") kept.push(`${iso.slice(8)}/${iso.slice(5, 7)} ${empName(emp)} : ${res.reason}`);
+    if (res.status !== "apply") return;
+    Object.assign(updates, res.updates);
+    applied.push({ iso, emp, plan });
+    if (res.replaced) replaced++;
+  });
+
+  const suffix = notes.length ? ` — ${notes.join(" — ")}` : "";
+  if (!applied.length) {
+    uiExportMsg(`Planning ${label} : rien à modifier${kept.length ? ` (${kept.length} saisie(s) conservée(s))` : ""}${suffix}`, !notes.length);
+    return [];
+  }
+
+  if (isWeek || replaced > 0) {
+    const shown = kept.slice(0, 12);
+    if (kept.length > shown.length) shown.push(`… et ${kept.length - shown.length} autre(s)`);
+    const ok = confirm(
+      `Planning ${label}${isWeek ? ` — semaine du ${dates[0]} au ${dates[dates.length - 1]}` : ` — ${dates[0]}`}\n\n` +
+      `${applied.length} modification(s), dont ${replaced} qui remplace(nt) une valeur existante.` +
+      (kept.length ? `\n\nConservé sans changement :\n${shown.join("\n")}` : "") +
+      (notes.length ? `\n\n⚠️ ${notes.join("\n⚠️ ")}` : "") +
+      `\n\nAppliquer ?`
+    );
+    if (!ok) {
+      uiExportMsg("Annulé : rien n'a été modifié", true);
+      return null;
+    }
+  }
+
+  await database.ref().update(updates);
+  if (typeof rebuildMerged === "function") rebuildMerged();
+  if (typeof render === "function") render();
+  uiExportMsg(
+    `Planning ${label} appliqué (${applied.length} modification(s)${kept.length ? `, ${kept.length} saisie(s) conservée(s)` : ""})${suffix} ${notes.length ? "⚠️" : "✅"}`,
+    !notes.length
+  );
+  return applied;
+}
+
+function buildPlanEntries(members, dates, getPlan) {
+  const entries = [];
+  dates.forEach(iso => members.forEach(emp => {
+    if (!isEmployeeStartedOnDate(emp, iso)) return;
+    const plan = getPlan(emp, iso);
+    if (plan) entries.push({ iso, emp, plan: { off: !!plan.off, hP: plan.hP } });
+  }));
+  return entries;
+}
+
+function getCaissePlan(emp, iso) {
+  const id = empId(emp);
+  return isSoumiaStaff(id) ? getSoumiaPlanning(iso) : getCaisseAlternance(id, iso);
+}
+
 async function applySingleCuisinePlan(id, date) {
   const plan = getCuisinePlanningInfo(id, date);
   if (!plan) return;
@@ -556,31 +774,15 @@ async function applyCuisinePlanningForDate(dateISO) {
     alert("Action réservée au Gérant ou pour la date d'aujourd'hui.");
     return;
   }
-  const cuisineMembers = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => e.poste === "CUISINE");
-  if (!cuisineMembers.length) {
-    alert("Aucun membre actif en cuisine trouvé pour cette date.");
+  const members = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => e.poste === "CUISINE");
+  if (!members.length) {
+    alert("Aucun membre actif trouvé pour cette date (Cuisine).");
     return;
   }
-
-  const updates = {};
-  cuisineMembers.forEach(emp => {
-    const id = empId(emp);
-    const plan = getCuisinePlanningInfo(id, dateISO);
-    if (!plan) return;
-    if (plan.off) {
-      updates[`presences/${dateISO}/${id}/off`] = true;
-      updates[`presences/${dateISO}/${id}/hP`] = null;
-    } else {
-      updates[`presences/${dateISO}/${id}/hP`] = plan.hP;
-      updates[`presences/${dateISO}/${id}/off`] = false;
-    }
-  });
-
   try {
-    await database.ref().update(updates);
-    uiExportMsg(`Planning Cuisine appliqué (${dateISO}) ✅`, true);
+    await applyPlanEntries({ label: "Cuisine", isWeek: false, entries: buildPlanEntries(members, [dateISO], (emp, iso) => getCuisinePlanningInfo(empId(emp), iso)) });
   } catch (e) {
-    console.error("Erreur application planning cuisine:", e);
+    console.error("Erreur application planning Cuisine:", e);
     uiExportMsg("Erreur lors de l'application du planning ❌", false);
   }
 }
@@ -590,41 +792,15 @@ async function applyCuisinePlanningForWeek(dateISO) {
     alert("L'application pour toute la semaine est réservée au Gérant.");
     return;
   }
-  const [yy, mm, dd] = dateISO.split('-').map(Number);
-  const cur = new Date(Date.UTC(yy, mm - 1, dd));
-  const dayOfWeek = cur.getUTCDay();
-  const diffToMonday = (dayOfWeek === 0 ? -6 : 1 - dayOfWeek);
-  const monday = new Date(cur);
-  monday.setUTCDate(cur.getUTCDate() + diffToMonday);
-
-  const updates = {};
-  const cuisineMembers = EQUIPE.filter(e => e.poste === "CUISINE");
-
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(monday);
-    d.setUTCDate(monday.getUTCDate() + i);
-    const iso = d.toISOString().slice(0, 10);
-
-    cuisineMembers.forEach(emp => {
-      if (!isEmployeeStartedOnDate(emp, iso)) return;
-      const id = empId(emp);
-      const plan = getCuisinePlanningInfo(id, iso);
-      if (!plan) return;
-      if (plan.off) {
-        updates[`presences/${iso}/${id}/off`] = true;
-        updates[`presences/${iso}/${id}/hP`] = null;
-      } else {
-        updates[`presences/${iso}/${id}/hP`] = plan.hP;
-        updates[`presences/${iso}/${id}/off`] = false;
-      }
-    });
+  const members = EQUIPE.filter(e => e.poste === "CUISINE");
+  if (!members.length) {
+    alert("Aucun membre trouvé (Cuisine).");
+    return;
   }
-
   try {
-    await database.ref().update(updates);
-    uiExportMsg("Planning Cuisine appliqué pour toute la semaine ✅", true);
+    await applyPlanEntries({ label: "Cuisine", isWeek: true, entries: buildPlanEntries(members, getWeekDates(dateISO), (emp, iso) => getCuisinePlanningInfo(empId(emp), iso)) });
   } catch (e) {
-    console.error("Erreur semaine cuisine:", e);
+    console.error("Erreur semaine Cuisine:", e);
     uiExportMsg("Erreur application semaine ❌", false);
   }
 }
@@ -658,41 +834,15 @@ async function applyCaissePlanningForDate(dateISO) {
     alert("Action réservée au Gérant ou pour la date d'aujourd'hui.");
     return;
   }
-  const caisseMembers = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => e.poste === "CAISSE");
-  if (!caisseMembers.length) {
-    alert("Aucun membre actif en caisse trouvé pour cette date.");
+  const members = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => e.poste === "CAISSE");
+  if (!members.length) {
+    alert("Aucun membre actif trouvé pour cette date (Caisse).");
     return;
   }
-  const updates = {};
-  caisseMembers.forEach(emp => {
-    const id = empId(emp);
-    if (isSoumiaStaff(id)) {
-      const plan = getSoumiaPlanning(dateISO);
-      if (!plan) return;
-      if (plan.off) {
-        updates[`presences/${dateISO}/${id}/off`] = true;
-        updates[`presences/${dateISO}/${id}/hP`] = null;
-      } else {
-        updates[`presences/${dateISO}/${id}/hP`] = plan.hP;
-        updates[`presences/${dateISO}/${id}/off`] = false;
-      }
-    } else {
-      const plan = getCaisseAlternance(id, dateISO);
-      if (!plan) return;
-      if (plan.off) {
-        updates[`presences/${dateISO}/${id}/off`] = true;
-        updates[`presences/${dateISO}/${id}/hP`] = null;
-      } else {
-        updates[`presences/${dateISO}/${id}/hP`] = plan.hP;
-        updates[`presences/${dateISO}/${id}/off`] = false;
-      }
-    }
-  });
   try {
-    await database.ref().update(updates);
-    uiExportMsg(`Planning Caisse appliqué (${dateISO}) ✅`, true);
+    await applyPlanEntries({ label: "Caisse", isWeek: false, entries: buildPlanEntries(members, [dateISO], getCaissePlan) });
   } catch (e) {
-    console.error("Erreur application planning caisse:", e);
+    console.error("Erreur application planning Caisse:", e);
     uiExportMsg("Erreur lors de l'application du planning ❌", false);
   }
 }
@@ -702,53 +852,15 @@ async function applyCaissePlanningForWeek(dateISO) {
     alert("L'application pour toute la semaine est réservée au Gérant.");
     return;
   }
-  const [yy, mm, dd] = dateISO.split('-').map(Number);
-  const cur = new Date(Date.UTC(yy, mm - 1, dd));
-  const dayOfWeek = cur.getUTCDay();
-  const diffToMonday = (dayOfWeek === 0 ? -6 : 1 - dayOfWeek);
-  const monday = new Date(cur);
-  monday.setUTCDate(cur.getUTCDate() + diffToMonday);
-
-  const caisseMembers = EQUIPE.filter(e => e.poste === "CAISSE");
-  const updates = {};
-
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(monday);
-    d.setUTCDate(monday.getUTCDate() + i);
-    const iso = d.toISOString().slice(0, 10);
-
-    caisseMembers.forEach(emp => {
-      if (!isEmployeeStartedOnDate(emp, iso)) return;
-      const id = empId(emp);
-      if (isSoumiaStaff(id)) {
-        const plan = getSoumiaPlanning(iso);
-        if (!plan) return;
-        if (plan.off) {
-          updates[`presences/${iso}/${id}/off`] = true;
-          updates[`presences/${iso}/${id}/hP`] = null;
-        } else {
-          updates[`presences/${iso}/${id}/hP`] = plan.hP;
-          updates[`presences/${iso}/${id}/off`] = false;
-        }
-      } else {
-        const plan = getCaisseAlternance(id, iso);
-        if (!plan) return;
-        if (plan.off) {
-          updates[`presences/${iso}/${id}/off`] = true;
-          updates[`presences/${iso}/${id}/hP`] = null;
-        } else {
-          updates[`presences/${iso}/${id}/hP`] = plan.hP;
-          updates[`presences/${iso}/${id}/off`] = false;
-        }
-      }
-    });
+  const members = EQUIPE.filter(e => e.poste === "CAISSE");
+  if (!members.length) {
+    alert("Aucun membre trouvé (Caisse).");
+    return;
   }
-
   try {
-    await database.ref().update(updates);
-    uiExportMsg("Planning Caisse appliqué pour toute la semaine ✅", true);
+    await applyPlanEntries({ label: "Caisse", isWeek: true, entries: buildPlanEntries(members, getWeekDates(dateISO), getCaissePlan) });
   } catch (e) {
-    console.error("Erreur semaine caisse:", e);
+    console.error("Erreur semaine Caisse:", e);
     uiExportMsg("Erreur application semaine ❌", false);
   }
 }
@@ -849,73 +961,25 @@ async function applyMenagePlanningForDate(dateISO) {
     alert("Action réservée au Gérant ou pour la date d'aujourd'hui.");
     return;
   }
-  const menageMembers = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => isMenageStaff(e) || isMenageStaff(empId(e)));
-  if (!menageMembers.length) {
-    alert("Aucun membre actif de l'équipe ménage trouvé pour cette date.");
+  const members = getActiveEquipeForDate(dateISO, EQUIPE).filter(e => isMenageStaff(e) || isMenageStaff(empId(e)));
+  if (!members.length) {
+    alert("Aucun membre actif trouvé pour cette date (Ménage).");
     return;
   }
-  const updates = {};
-  const now = Date.now();
-  const isAdmin = isGerant();
-
-  menageMembers.forEach(emp => {
-    const id = empId(emp);
-    const plan = getMenagePlanningInfo(emp, dateISO);
-    if (!plan) return;
-
-    if (plan.off) {
-      updates[`presences/${dateISO}/${id}/off`] = true;
-      updates[`presences/${dateISO}/${id}/hA`] = null;
-      updates[`presences/${dateISO}/${id}/hP`] = null;
-      updates[`presences/${dateISO}/${id}/retard`] = null;
-      updates[`presences/${dateISO}/${id}/retardMin`] = null;
-      updates[`presences/${dateISO}/${id}/timestamp`] = null;
-      updates[`presences/${dateISO}/${id}/lastEditAt`] = now;
-      updates[`presences/${dateISO}/${id}/lastEditByAdmin`] = isAdmin;
-      if (isAdmin) {
-        updates[`punches/${dateISO}/${id}`] = null;
-      }
-    } else {
-      updates[`presences/${dateISO}/${id}/off`] = false;
-      updates[`presences/${dateISO}/${id}/hA`] = plan.hA;
-      updates[`presences/${dateISO}/${id}/hP`] = plan.hA;
-      updates[`presences/${dateISO}/${id}/retard`] = false;
-      updates[`presences/${dateISO}/${id}/retardMin`] = 0;
-      updates[`presences/${dateISO}/${id}/timestamp`] = now;
-      updates[`presences/${dateISO}/${id}/lastEditAt`] = now;
-      updates[`presences/${dateISO}/${id}/lastEditByAdmin`] = isAdmin;
-      if (isAdmin) {
-        updates[`punches/${dateISO}/${id}`] = {
-          empKey: id,
-          hA: plan.hA,
-          retard: false,
-          retardMin: 0,
-          timestamp: now
-        };
-      }
-    }
-  });
-
   try {
-    await database.ref().update(updates);
-    menageMembers.forEach(emp => {
-      const id = empId(emp);
-      const plan = getMenagePlanningInfo(emp, dateISO);
-      if (!plan) return;
-      schedulePresenceExport(id, empName(emp), dateISO, {
-        hP: plan.off ? "" : plan.hA,
-        hA: plan.off ? "" : plan.hA,
+    const applied = await applyPlanEntries({ label: "Ménage", isWeek: false, isMenage: true, entries: buildPlanEntries(members, [dateISO], getMenagePlanningInfo) });
+    (applied || []).forEach(({ emp, plan }) => {
+      schedulePresenceExport(empId(emp), empName(emp), dateISO, {
+        hP: plan.off ? "" : plan.hP,
+        hA: plan.off ? "" : plan.hP,
         off: plan.off,
         retard: false,
         retardMin: 0
       });
     });
-    if (typeof rebuildMerged === "function") rebuildMerged();
-    if (typeof render === "function") render();
-    uiExportMsg(`Planning Ménage appliqué (${dateISO}) ✅`, true);
   } catch (e) {
-    console.error("Erreur application planning ménage:", e);
-    uiExportMsg("Erreur lors de l'application du planning ménage ❌", false);
+    console.error("Erreur application planning Ménage:", e);
+    uiExportMsg("Erreur lors de l'application du planning ❌", false);
   }
 }
 
@@ -924,72 +988,31 @@ async function applyMenagePlanningForWeek(dateISO) {
     alert("L'application pour toute la semaine est réservée au Gérant.");
     return;
   }
-  const [yy, mm, dd] = dateISO.split('-').map(Number);
-  const cur = new Date(Date.UTC(yy, mm - 1, dd));
-  const dayOfWeek = cur.getUTCDay();
-  const diffToMonday = (dayOfWeek === 0 ? -6 : 1 - dayOfWeek);
-  const monday = new Date(cur);
-  monday.setUTCDate(cur.getUTCDate() + diffToMonday);
-
-  const menageMembers = EQUIPE.filter(e => isMenageStaff(e) || isMenageStaff(empId(e)));
-  if (!menageMembers.length) {
-    alert("Aucun membre de l'équipe ménage trouvé.");
+  const members = EQUIPE.filter(e => isMenageStaff(e) || isMenageStaff(empId(e)));
+  if (!members.length) {
+    alert("Aucun membre trouvé (Ménage).");
     return;
   }
-
-  const updates = {};
-  const now = Date.now();
-
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(monday);
-    d.setUTCDate(monday.getUTCDate() + i);
-    const iso = d.toISOString().slice(0, 10);
-
-    menageMembers.forEach(emp => {
-      if (!isEmployeeStartedOnDate(emp, iso)) return;
-      const id = empId(emp);
-      const plan = getMenagePlanningInfo(emp, iso);
-      if (!plan) return;
-
-      if (plan.off) {
-        updates[`presences/${iso}/${id}/off`] = true;
-        updates[`presences/${iso}/${id}/hA`] = null;
-        updates[`presences/${iso}/${id}/hP`] = null;
-        updates[`presences/${iso}/${id}/retard`] = null;
-        updates[`presences/${iso}/${id}/retardMin`] = null;
-        updates[`presences/${iso}/${id}/timestamp`] = null;
-        updates[`presences/${iso}/${id}/lastEditAt`] = now;
-        updates[`presences/${iso}/${id}/lastEditByAdmin`] = true;
-        updates[`punches/${iso}/${id}`] = null;
-      } else {
-        updates[`presences/${iso}/${id}/off`] = false;
-        updates[`presences/${iso}/${id}/hA`] = plan.hA;
-        updates[`presences/${iso}/${id}/hP`] = plan.hA;
-        updates[`presences/${iso}/${id}/retard`] = false;
-        updates[`presences/${iso}/${id}/retardMin`] = 0;
-        updates[`presences/${iso}/${id}/timestamp`] = now;
-        updates[`presences/${iso}/${id}/lastEditAt`] = now;
-        updates[`presences/${iso}/${id}/lastEditByAdmin`] = true;
-        updates[`punches/${iso}/${id}`] = {
-          empKey: id,
-          hA: plan.hA,
-          retard: false,
-          retardMin: 0,
-          timestamp: now
-        };
-      }
-    });
-  }
-
   try {
-    await database.ref().update(updates);
-    if (typeof rebuildMerged === "function") rebuildMerged();
-    if (typeof render === "function") render();
-    uiExportMsg("Planning Ménage appliqué pour toute la semaine ✅", true);
+    await applyPlanEntries({ label: "Ménage", isWeek: true, isMenage: true, entries: buildPlanEntries(members, getWeekDates(dateISO), getMenagePlanningInfo) });
   } catch (e) {
-    console.error("Erreur semaine ménage:", e);
-    uiExportMsg("Erreur application semaine ménage ❌", false);
+    console.error("Erreur semaine Ménage:", e);
+    uiExportMsg("Erreur application semaine ❌", false);
   }
+}
+
+// Découpe un CSV en enregistrements sans couper les cellules contenant un retour à la ligne
+function splitCsvRecords(text) {
+  const out = [];
+  let cur = "";
+  let inQ = false;
+  for (const ch of String(text || "").replace(/\r\n?/g, "\n")) {
+    if (ch === '"') inQ = !inQ;
+    if (ch === "\n" && !inQ) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map(r => r.trim()).filter(Boolean);
 }
 
 async function fetchSheetCsvRows(sheetUrl) {
@@ -997,9 +1020,11 @@ async function fetchSheetCsvRows(sheetUrl) {
   if (!url.includes("headers=")) {
     url += (url.includes("?") ? "&" : "?") + "headers=1";
   }
-  let resp = await fetch(url, { cache: "no-store" });
-  let text = await resp.text();
-  let rows = text.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+  const resp = await fetch(url, { cache: "no-store" });
+  if (!resp.ok) throw new Error("Google Sheet : réponse " + resp.status);
+  const text = await resp.text();
+  if (/^\s*</.test(text)) throw new Error("Google Sheet inaccessible (page de connexion reçue)");
+  let rows = splitCsvRecords(text);
 
   // Sécurité anti-agrégation GViz : si <= 8 lignes retournées, bascule sur export CSV direct
   if (rows.length <= 8 && sheetUrl.includes("/gviz/tq")) {
@@ -1010,7 +1035,7 @@ async function fetchSheetCsvRows(sheetUrl) {
       const expResp = await fetch(exportUrl, { cache: "no-store" });
       if (expResp.ok) {
         const expText = await expResp.text();
-        const expRows = expText.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+        const expRows = /^\s*</.test(expText) ? [] : splitCsvRecords(expText);
         if (expRows.length > rows.length) rows = expRows;
       }
     } catch (e) {
@@ -1020,213 +1045,147 @@ async function fetchSheetCsvRows(sheetUrl) {
   return rows;
 }
 
+function findSheetRowForDate(rows, iso) {
+  const [yy, mm, dd] = iso.split('-').map(Number);
+  for (let i = 1; i < rows.length; i++) {
+    const c = parseSheetCsvLine(rows[i]);
+    if (!c[0] || c[0].toUpperCase().includes("DATE")) continue;
+    const d = parseSheetDateLabel(c[0]);
+    if (!d || d.getMonth() !== mm - 1 || d.getDate() !== dd) continue;
+    if (!/\b\d{4}\b/.test(c[0]) || d.getFullYear() === yy) return c;
+  }
+  return null;
+}
+
+function describeSheetRange(rows) {
+  const dates = rows.slice(1).map(r => parseSheetCsvLine(r)[0])
+    .filter(l => l && !l.toUpperCase().includes("DATE"))
+    .map(parseSheetDateLabel).filter(Boolean);
+  if (!dates.length) return "";
+  const fmtD = d => `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return `\n\nDates présentes dans le Google Sheet : du ${fmtD(dates[0])} au ${fmtD(dates[dates.length - 1])}.`;
+}
+
+// Noms écrits dans une cellule qui ne correspondent à aucun collaborateur connu
+function findUnknownSheetNames(cell, equipe) {
+  return [...new Set(String(cell || "")
+    .replace(/\([^)]*\)?/g, " ")
+    .split(/[,;\/\n+&]|\s+et\s+/i)
+    .map(t => t.replace(/\b\d{1,2}\s*[hH:]\s*\d{0,2}\b/g, " ").replace(/^[\s\-–—.]+|[\s\-–—.]+$/g, ""))
+    .filter(t => /[a-zà-ÿ]{3}/i.test(t) && t.split(/\s+/).length <= 3)
+    .filter(t => !/^(repos|off|out|conge|congé|ferme|fermé)$/i.test(t))
+    .filter(t => !equipe.some(emp => isStaffInSheetShift(t, emp))))];
+}
+
+/**
+ * Traduit une ligne du Sheet en plannings.
+ * Personne n'est mis en repos si la ligne est incomplète ; les absents d'une ligne contenant
+ * un nom non reconnu sont renvoyés dans `doubtful` pour que l'utilisateur tranche.
+ */
+function readSheetDay(row, members, iso, equipe) {
+  const matin = row[1] || "";
+  const soir = row[2] || "";
+  const found = [];
+  const absent = [];
+  members.filter(emp => isEmployeeStartedOnDate(emp, iso)).forEach(emp => {
+    const inMatin = isStaffInSheetShift(matin, emp);
+    const inSoir = isStaffInSheetShift(soir, emp);
+    if (!inMatin && !inSoir) {
+      absent.push({ iso, emp, plan: { off: true, hP: "" } });
+      return;
+    }
+    const custom = extractCustomHourFromSheetString(matin, emp) || extractCustomHourFromSheetString(soir, emp);
+    found.push({ iso, emp, plan: { off: false, hP: custom || (inMatin ? getShiftHMatin(iso) : SHIFT_H_SOIR) } });
+  });
+  const unknown = [...new Set([...findUnknownSheetNames(matin, equipe), ...findUnknownSheetNames(soir, equipe)])];
+  return { found, absent, unknown, incomplete: !matin.trim() || !soir.trim() || !found.length };
+}
+
+async function applySheetPlanning(poste, sheetUrl, dateISO, isWeek) {
+  const members = EQUIPE.filter(e => e.poste === poste);
+  if (!members.length) {
+    alert(`Aucun membre trouvé pour le poste ${poste}.`);
+    return;
+  }
+  uiExportMsg(`Lecture Sheet ${poste}${isWeek ? " (Semaine)" : ""}…`, true);
+
+  let rows;
+  try {
+    rows = await fetchSheetCsvRows(sheetUrl);
+  } catch (e) {
+    console.error(`Erreur lecture Sheet ${poste}:`, e);
+    alert(`Impossible de lire le Google Sheet ${poste}. Rien n'a été modifié.`);
+    uiExportMsg(`Erreur Sheet ${poste} ❌`, false);
+    return;
+  }
+
+  try {
+    const short = iso => `${iso.slice(8)}/${iso.slice(5, 7)}`;
+    const dates = isWeek ? getWeekDates(dateISO) : [dateISO];
+    const missing = [];
+    const incomplete = [];
+    const unknown = new Set();
+    const doubtful = [];
+    const entries = [];
+
+    dates.forEach(iso => {
+      const row = findSheetRowForDate(rows, iso);
+      if (!row) { missing.push(iso); return; }
+      const day = readSheetDay(row, members, iso, EQUIPE);
+      entries.push(...day.found);
+      if (day.incomplete) { incomplete.push(iso); return; }
+      if (day.unknown.length && day.absent.length) {
+        day.unknown.forEach(n => unknown.add(n));
+        doubtful.push(...day.absent);
+      } else {
+        entries.push(...day.absent);
+      }
+    });
+
+    if (missing.length === dates.length) {
+      const what = isWeek ? `Aucune date de la semaine (${dates[0]} au ${dates[6]})` : `Date ${dateISO}`;
+      alert(`${what} introuvable dans le Google Sheet ${poste}.${describeSheetRange(rows)}\n\nRien n'a été modifié.`);
+      uiExportMsg("Date absente du Sheet ⚠️", false);
+      return;
+    }
+
+    const notes = [];
+    if (missing.length) notes.push(`Dates absentes du Sheet : ${missing.map(short).join(", ")}`);
+    if (incomplete.length) notes.push(`Matin ou soir vide le ${incomplete.map(short).join(", ")} : personne mis en repos ces jours-là`);
+    if (doubtful.length) {
+      const who = [...new Set(doubtful.map(d => `${short(d.iso)} ${empName(d.emp)}`))];
+      const ok = confirm(
+        `Nom(s) non reconnu(s) dans le Sheet ${poste} : ${[...unknown].join(", ")}\n\n` +
+        `Ces collaborateurs n'ont pas été trouvés dans le planning :\n${who.slice(0, 15).join("\n")}${who.length > 15 ? `\n… et ${who.length - 15} autre(s)` : ""}\n\n` +
+        `OK = les mettre en Repos (OUT)\nAnnuler = ne pas les modifier`
+      );
+      if (ok) entries.push(...doubtful);
+      else notes.push(`Nom(s) à vérifier : ${[...unknown].join(", ")}`);
+    }
+
+    await applyPlanEntries({ label: poste, entries, isWeek, notes });
+  } catch (e) {
+    console.error(`Erreur application planning ${poste}:`, e);
+    uiExportMsg(`Erreur application planning ${poste} ❌`, false);
+  }
+}
+
 async function applySheetPlanningForPoste(poste, sheetUrl, dateISO) {
-  if (!dateISO) dateISO = (typeof getMarocDate === "function" ? getMarocDate() : new Date().toISOString().slice(0, 10));
+  if (!dateISO) dateISO = getMarocDate();
   if (!canEditHP("", dateISO)) {
     alert("Action réservée au Gérant ou pour la date d'aujourd'hui.");
     return;
   }
-  const members = EQUIPE.filter(e => e.poste === poste);
-  if (!members.length) {
-    alert(`Aucun membre trouvé pour le poste ${poste}.`);
-    return;
-  }
-
-  uiExportMsg(`Lecture Sheet ${poste}…`, true);
-
-  try {
-    const rows = await fetchSheetCsvRows(sheetUrl);
-
-    const [yy, mm, dd] = dateISO.split('-').map(Number);
-    const targetDate = new Date(yy, mm - 1, dd);
-    targetDate.setHours(0, 0, 0, 0);
-
-    let matchingRow = null;
-    for (let i = 1; i < rows.length; i++) {
-      const c = parseSheetCsvLine(rows[i]);
-      if (!c[0] || c[0].toUpperCase().includes("DATE")) continue;
-      const rowDate = parseSheetDateLabel(c[0]);
-      if (rowDate &&
-          rowDate.getMonth() === targetDate.getMonth() &&
-          rowDate.getDate() === targetDate.getDate()) {
-        const hasExplicitYear = /\b\d{4}\b/.test(c[0]);
-        if (!hasExplicitYear || rowDate.getFullYear() === targetDate.getFullYear()) {
-          matchingRow = c;
-          break;
-        }
-      }
-    }
-
-    if (!matchingRow) {
-      const detected = [];
-      for (let r = 1; r < rows.length; r++) {
-        const row = parseSheetCsvLine(rows[r]);
-        if (!row[0] || row[0].toUpperCase().includes("DATE")) continue;
-        const pd = parseSheetDateLabel(row[0]);
-        if (pd) detected.push(pd);
-      }
-      let rangeMsg = "";
-      if (detected.length > 0) {
-        const d0 = detected[0];
-        const dEnd = detected[detected.length - 1];
-        const fmtD = d => `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
-        rangeMsg = `\n\nDates présentes dans le Google Sheet : du ${fmtD(d0)} au ${fmtD(dEnd)}.`;
-      }
-      alert(`Date ${dateISO} introuvable dans le Google Sheet ${poste}.${rangeMsg}\n\nVérifiez que cette date est bien renseignée dans votre Google Sheet.`);
-      uiExportMsg(`Date absente du Sheet ⚠️`, false);
-      return;
-    }
-
-    const matinStr = matchingRow[1] || "";
-    const soirStr  = matchingRow[2] || "";
-
-    const updates = {};
-    const morningHour = (typeof getShiftHMatin === "function") ? getShiftHMatin(dateISO) : (dateISO >= "2026-09-28" ? "06:45" : SHIFT_H_MATIN);
-    members.forEach(emp => {
-      if (!isEmployeeStartedOnDate(emp, dateISO)) return;
-      const id = empId(emp);
-      const inMatin = isStaffInSheetShift(matinStr, emp);
-      const inSoir  = isStaffInSheetShift(soirStr, emp);
-
-      if (inMatin || inSoir) {
-        const customHour = (typeof extractCustomHourFromSheetString === "function")
-          ? (extractCustomHourFromSheetString(matinStr, emp) || extractCustomHourFromSheetString(soirStr, emp))
-          : null;
-        updates[`presences/${dateISO}/${id}/hP`] = customHour || (inMatin ? morningHour : SHIFT_H_SOIR);
-        updates[`presences/${dateISO}/${id}/off`] = false;
-      } else {
-        updates[`presences/${dateISO}/${id}/off`] = true;
-        updates[`presences/${dateISO}/${id}/hP`] = null;
-      }
-    });
-
-    await database.ref().update(updates);
-    uiExportMsg(`Planning ${poste} appliqué (${dateISO}) ✅`, true);
-    if (typeof rebuildMerged === "function") rebuildMerged();
-    if (typeof render === "function") render();
-  } catch (e) {
-    console.error(`Erreur application planning ${poste}:`, e);
-    alert(`Erreur réseau lors de la lecture du Google Sheet ${poste}.`);
-    uiExportMsg(`Erreur Sheet ${poste} ❌`, false);
-  }
+  return applySheetPlanning(poste, sheetUrl, dateISO, false);
 }
 
 async function applySheetPlanningForPosteWeek(poste, sheetUrl, dateISO) {
-  if (!dateISO) dateISO = (typeof getMarocDate === "function" ? getMarocDate() : new Date().toISOString().slice(0, 10));
+  if (!dateISO) dateISO = getMarocDate();
   if (!isGerant()) {
     alert("L'application pour toute la semaine est réservée au Gérant.");
     return;
   }
-  const members = EQUIPE.filter(e => e.poste === poste);
-  if (!members.length) {
-    alert(`Aucun membre trouvé pour le poste ${poste}.`);
-    return;
-  }
-
-  uiExportMsg(`Lecture Sheet ${poste} (Semaine)…`, true);
-
-  try {
-    const rows = await fetchSheetCsvRows(sheetUrl);
-
-    const [yy, mm, dd] = dateISO.split('-').map(Number);
-    const cur = new Date(Date.UTC(yy, mm - 1, dd));
-    const dayOfWeek = cur.getUTCDay();
-    const diffToMonday = (dayOfWeek === 0 ? -6 : 1 - dayOfWeek);
-    const monday = new Date(cur);
-    monday.setUTCDate(cur.getUTCDate() + diffToMonday);
-
-    const updates = {};
-    let appliedDaysCount = 0;
-    const missingDays = [];
-
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(monday);
-      d.setUTCDate(monday.getUTCDate() + i);
-      const iso = d.toISOString().slice(0, 10);
-      const [yN, mN, dN] = iso.split('-').map(Number);
-
-      let matchingRow = null;
-      for (let r = 1; r < rows.length; r++) {
-        const c = parseSheetCsvLine(rows[r]);
-        if (!c[0] || c[0].toUpperCase().includes("DATE")) continue;
-        const rowDate = parseSheetDateLabel(c[0]);
-        if (rowDate &&
-            rowDate.getMonth() === (mN - 1) &&
-            rowDate.getDate() === dN) {
-          const hasExplicitYear = /\b\d{4}\b/.test(c[0]);
-          if (!hasExplicitYear || rowDate.getFullYear() === yN) {
-            matchingRow = c;
-            break;
-          }
-        }
-      }
-
-      if (!matchingRow) {
-        missingDays.push(iso);
-        continue;
-      }
-
-      appliedDaysCount++;
-      const matinStr = matchingRow[1] || "";
-      const soirStr  = matchingRow[2] || "";
-      const morningHour = (typeof getShiftHMatin === "function") ? getShiftHMatin(iso) : (iso >= "2026-09-28" ? "06:45" : SHIFT_H_MATIN);
-
-      members.forEach(emp => {
-        if (!isEmployeeStartedOnDate(emp, iso)) return;
-        const id = empId(emp);
-        const inMatin = isStaffInSheetShift(matinStr, emp);
-        const inSoir  = isStaffInSheetShift(soirStr, emp);
-
-        if (inMatin || inSoir) {
-          const customHour = (typeof extractCustomHourFromSheetString === "function")
-            ? (extractCustomHourFromSheetString(matinStr, emp) || extractCustomHourFromSheetString(soirStr, emp))
-            : null;
-          updates[`presences/${iso}/${id}/hP`] = customHour || (inMatin ? morningHour : SHIFT_H_SOIR);
-          updates[`presences/${iso}/${id}/off`] = false;
-        } else {
-          updates[`presences/${iso}/${id}/off`] = true;
-          updates[`presences/${iso}/${id}/hP`] = null;
-        }
-      });
-    }
-
-    if (appliedDaysCount === 0) {
-      const detected = [];
-      for (let r = 1; r < rows.length; r++) {
-        const row = parseSheetCsvLine(rows[r]);
-        if (!row[0] || row[0].toUpperCase().includes("DATE")) continue;
-        const pd = parseSheetDateLabel(row[0]);
-        if (pd) detected.push(pd);
-      }
-      let rangeMsg = "";
-      if (detected.length > 0) {
-        const d0 = detected[0];
-        const dEnd = detected[detected.length - 1];
-        const fmtD = d => `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
-        rangeMsg = `\n\nDates actuellement présentes dans le Google Sheet : du ${fmtD(d0)} au ${fmtD(dEnd)}.`;
-      }
-      const startMondayIso = monday.toISOString().slice(0, 10);
-      const endSunday = new Date(monday);
-      endSunday.setUTCDate(monday.getUTCDate() + 6);
-      const endSundayIso = endSunday.toISOString().slice(0, 10);
-      alert(`Aucune date de la semaine (${startMondayIso} au ${endSundayIso}) trouvée dans le Google Sheet ${poste}.${rangeMsg}\n\nVeuillez vérifier que cette semaine est bien saisie dans votre Google Sheet.`);
-      uiExportMsg(`Dates absentes du Sheet ⚠️`, false);
-      return;
-    }
-
-    await database.ref().update(updates);
-    const msg = missingDays.length > 0
-      ? `Planning ${poste} appliqué pour ${appliedDaysCount}/7 jours (manquants: ${missingDays.join(', ')}) ⚠️`
-      : `Planning ${poste} appliqué pour toute la semaine (${appliedDaysCount} jours) ✅`;
-    uiExportMsg(msg, missingDays.length === 0);
-
-    if (typeof rebuildMerged === "function") rebuildMerged();
-    if (typeof render === "function") render();
-  } catch (e) {
-    console.error(`Erreur application semaine ${poste}:`, e);
-    alert(`Erreur réseau lors de la lecture du Google Sheet ${poste}.`);
-    uiExportMsg(`Erreur Sheet ${poste} ❌`, false);
-  }
+  return applySheetPlanning(poste, sheetUrl, dateISO, true);
 }
 
 async function applyBarPlanningForDate(dateISO) {

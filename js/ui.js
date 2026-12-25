@@ -429,8 +429,84 @@ function showLoginUI() {
   setRoleLine();
 }
 
+// ─── SAISIE DES HEURES : ENREGISTRER L'HEURE COMPLÈTE, PAS CHAQUE CHIFFRE ───
+// Chrome émet "change" à chaque chiffre tapé. On attend donc la sortie du champ, Entrée,
+// ou, sur écran tactile, 2 s sans changement après le choix dans le sélecteur.
+let timeEdit = null;        // champ en cours de saisie
+let timeEditTimer = null;
+let pointerIsDown = false;  // ne pas redessiner entre l'appui et le clic : le bouton visé disparaîtrait
+let renderQueued = false;
+
+function isRenderBlocked() {
+  if (timeEdit && !timeEdit.isConnected) timeEdit = null;
+  return !!timeEdit || pointerIsDown;
+}
+
+function flushQueuedRender() {
+  if (renderQueued && !isRenderBlocked()) render();
+}
+
+function commitTimeEdit() {
+  const el = timeEdit;
+  clearTimeout(timeEditTimer);
+  timeEdit = null;
+  if (!el || !el.isConnected) return;
+  const incomplete = !!(el.validity && el.validity.badInput);
+  if (!incomplete && el.value !== el.defaultValue) {
+    upd(el.dataset.emp, el.dataset.field, el.value);
+  } else {
+    el.value = el.defaultValue; // saisie incomplète ou inchangée : on remet l'heure enregistrée
+  }
+  flushQueuedRender();
+}
+
+function initTimeEditing() {
+  const list = document.getElementById("staffList");
+  if (!list) return;
+  const isTime = el => !!(el && el.matches && el.matches('input[type="time"][data-field]'));
+
+  list.addEventListener("keydown", e => {
+    if (!isTime(e.target)) return;
+    if (e.key === "Enter") { e.preventDefault(); e.target.blur(); return; }
+    if (e.key === "Escape") {
+      e.target.value = e.target.defaultValue;
+      e.target.blur();
+      return;
+    }
+    if (e.key !== "Tab" && e.key !== "Shift") timeEdit = e.target;
+  });
+  list.addEventListener("input", e => {
+    if (!isTime(e.target)) return;
+    timeEdit = e.target;
+    clearTimeout(timeEditTimer);
+    if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
+      const el = e.target;
+      timeEditTimer = setTimeout(() => {
+        if (timeEdit !== el) return;
+        commitTimeEdit();
+        el.blur();
+      }, 2000);
+    }
+  });
+  list.addEventListener("focusout", e => {
+    if (isTime(e.target) && e.target === timeEdit) commitTimeEdit();
+  });
+
+  document.addEventListener("pointerdown", () => { pointerIsDown = true; }, true);
+  const release = () => { pointerIsDown = false; setTimeout(flushQueuedRender, 0); };
+  document.addEventListener("pointerup", release, true);
+  document.addEventListener("pointercancel", release, true);
+  window.addEventListener("blur", release);
+  // Fermeture ou changement d'onglet : ne pas perdre l'heure en cours
+  document.addEventListener("visibilitychange", () => { if (document.hidden) commitTimeEdit(); });
+  window.addEventListener("pagehide", commitTimeEdit);
+}
+if (typeof document !== "undefined") initTimeEditing();
+
 // ─── RENDU DU PERSONNEL (AVEC VIGNETTES RETARD ORANGE & ROUGE SAIGNANT) ───
 function render() {
+  if (isRenderBlocked()) { renderQueued = true; return; }
+  renderQueued = false;
   const selectedDate = document.getElementById('datePicker').value || getMarocDate();
   const list = document.getElementById('staffList');
   if (!list) return;
@@ -821,7 +897,7 @@ function render() {
                         style="background: #ffffff; border:1px solid rgba(14,165,233,.45); color:#0c4a6e"
                         value="${sched.safeHA}"
                         placeholder="--:--"
-                        onchange="upd('${safeId}','hA',this.value)">`
+                        data-emp="${safeId}" data-field="hA">`
                     : `<div class="w-full bg-slate-100 rounded-xl text-xs font-extrabold px-2.5 py-1.5 text-slate-500 text-center">
                         ${sched.safeHA || "Non renseigné"}
                       </div>`
@@ -846,7 +922,7 @@ function render() {
                   class="w-full bg-[color:var(--soft)] rounded-xl text-sm font-bold px-3 py-2 accentRing"
                   value="${sched.displayHP}"
                   ${canHP ? "" : "disabled"}
-                  onchange="upd('${safeId}','hP',this.value)">
+                  data-emp="${safeId}" data-field="hP">
                 
                 ${sched.soumiaPlan ? `
                   <div class="mt-1 flex items-center gap-1.5 flex-wrap">
@@ -914,7 +990,7 @@ function render() {
                       class="w-full rounded-xl text-sm font-extrabold px-3 py-2 accentRing ${sched.isLateHeavy ? 'text-red-900 font-black' : ''}"
                       style="background: ${sched.isLateHeavy ? 'rgba(239,68,68,.15)' : 'rgba(197,160,89,.10)'}; border:1px solid ${sched.isLateHeavy ? 'rgba(239,68,68,.40)' : 'rgba(197,160,89,.30)'}"
                       value="${sched.safeHA}"
-                      onchange="upd('${safeId}','hA',this.value)">`
+                      data-emp="${safeId}" data-field="hA">`
                   : `<div class="w-full ${sched.isLateHeavy ? 'bg-red-100/70 text-red-900 font-black' : 'bg-slate-100 text-slate-500'} rounded-xl text-sm font-extrabold px-3 py-2 text-center">
                       ${sched.safeHA || "--:--"}
                     </div>`
