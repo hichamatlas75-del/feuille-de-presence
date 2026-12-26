@@ -73,6 +73,14 @@ describe('OUT et heure prévue', () => {
     assert.equal(get(`${TODAY}/${H}/hA`), null);
   });
 
+  it('OUT réactivé nettoie le drapeau on=false', async () => {
+    tree = { presences: { [TODAY]: { [H]: { off: true, on: false } } } };
+    ctx.presencesCache = get(`presences/${TODAY}`);
+    await ctx.upd(H, 'off', false);
+    assert.equal(get(`presences/${TODAY}/${H}`).off, false);
+    assert.equal(get(`presences/${TODAY}/${H}`).on, undefined);
+  });
+
   it('changer hP met à jour le retard enregistré', async () => {
     seedLate();
     await ctx.upd(H, 'hP', '07:30');
@@ -115,14 +123,26 @@ describe('Planning semaine', () => {
     assert.equal(get('presences/2026-12-26/SBAI_HAKIMA').off, false);
   });
 
-  it('recalcule le retard quand le planning change hP après l\'arrivée', async () => {
+  it('recalcule le retard quand le planning change hP après l\'arrivée et nettoie le motif si plus en retard', async () => {
     tree = {
-      presences: { [TODAY]: { BOUCHNAK_NAOUAL: { hP: '14:00', hA: '15:10', retard: true, retardMin: 70 } } },
-      punches: { [TODAY]: { BOUCHNAK_NAOUAL: { hA: '15:10', retard: true, retardMin: 70 } } }
+      presences: { [TODAY]: {
+        BOUCHNAK_NAOUAL: { hP: '14:00', hA: '15:10', retard: true, retardMin: 70 },
+        BOURAHMA_ANAS: { hP: '14:00', hA: '14:40', retard: true, retardMin: 40, motif: 'Bus' }
+      } },
+      punches: { [TODAY]: {
+        BOUCHNAK_NAOUAL: { hA: '15:10', retard: true, retardMin: 70 },
+        BOURAHMA_ANAS: { hA: '14:40', retard: true, retardMin: 40, motif: 'Bus' }
+      } },
+      broadcast: { motifs: { [TODAY]: { BOURAHMA_ANAS: 'Bus' } } }
     };
     await ctx.applyCuisinePlanningForDate(TODAY);
     assert.equal(get(`presences/${TODAY}/BOUCHNAK_NAOUAL`).retardMin, 10);
     assert.equal(get(`punches/${TODAY}/BOUCHNAK_NAOUAL`).retardMin, 10);
+    // Jeudi : ANAS a hP = 15:00 -> hA 14:40 n'est plus en retard, motif nettoyé
+    assert.equal(get(`presences/${TODAY}/BOURAHMA_ANAS`).retard, false);
+    assert.equal(get(`presences/${TODAY}/BOURAHMA_ANAS`).retardMin, 0);
+    assert.equal(get(`broadcast/motifs/${TODAY}/BOURAHMA_ANAS`), null);
+    assert.equal(get(`punches/${TODAY}/BOURAHMA_ANAS/motif`), null);
   });
 });
 
@@ -172,5 +192,19 @@ describe('Import Google Sheet', () => {
     await ctx.applyServicePlanningForDate(TODAY);
     assert.deepEqual(tree, {});
     assert.equal(alerts.length, 1);
+  });
+});
+
+describe('Normalisation équipe (BAJJOU NASSIM)', () => {
+  it('garantit la présence et dateDebut=2026-07-01 dans normalizeEquipeSnapshot', () => {
+    const fromEmpty = ctx.normalizeEquipeSnapshot([{ nom: 'ALAOUI', prenom: 'LAZIZ', poste: 'SERVICE' }]);
+    const added = fromEmpty.find(e => e.nom === 'BAJJOU' && e.prenom === 'NASSIM');
+    assert.ok(added);
+    assert.equal(added.poste, 'BAR');
+    assert.equal(added.dateDebut, '2026-07-01');
+
+    const fromExisting = ctx.normalizeEquipeSnapshot([{ nom: 'BAJJOU', prenom: 'NASSIM', poste: 'BAR' }]);
+    const normalized = fromExisting.find(e => e.nom === 'BAJJOU' && e.prenom === 'NASSIM');
+    assert.equal(normalized.dateDebut, '2026-07-01');
   });
 });

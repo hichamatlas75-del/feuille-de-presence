@@ -483,9 +483,10 @@ function initTimeEditing() {
       const el = e.target;
       timeEditTimer = setTimeout(() => {
         if (timeEdit !== el) return;
+        if (el.validity && el.validity.badInput) return;
         commitTimeEdit();
         el.blur();
-      }, 2000);
+      }, 3500);
     }
   });
   list.addEventListener("focusout", e => {

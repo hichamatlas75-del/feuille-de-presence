@@ -167,6 +167,23 @@ function normalizeEquipeSnapshot(val) {
     });
   }
 
+  // Garantir la présence et la dateDebut (01/07/2026) de Bajjou Nassim (BAR)
+  const bajjou = out.find(e => {
+    const n = normalizeKeyPart(e.nom);
+    const p = normalizeKeyPart(e.prenom);
+    return n.includes("BAJJOU") && p.includes("NASSIM");
+  });
+  if (bajjou) {
+    if (!bajjou.dateDebut) bajjou.dateDebut = "2026-07-01";
+  } else {
+    out.push({
+      nom: "BAJJOU",
+      prenom: "NASSIM",
+      poste: "BAR",
+      dateDebut: "2026-07-01"
+    });
+  }
+
   return out;
 }
 
@@ -226,7 +243,7 @@ function clearEmployeePunch(id, emp, date) {
   const punchKeys = new Set([id, ...findEmpKeys(typeof punchesCache !== "undefined" ? punchesCache : null, emp, id)]);
   punchKeys.forEach(k => jobs.push(database.ref('punches/' + date + '/' + k).remove()));
   findEmpKeys(typeof rootPunchesCache !== "undefined" ? rootPunchesCache : null, emp, id).forEach(k => {
-    jobs.push(database.ref(date + '/' + k).update({ hA: null, retard: null, retardMin: null }));
+    jobs.push(database.ref(date + '/' + k).update({ hA: null, retard: null, retardMin: null }).catch(() => {}));
   });
   return Promise.all(jobs);
 }
@@ -325,6 +342,8 @@ async function upd(id, f, v) {
       payload.retard = null;
       payload.retardMin = null;
       payload.on = false;
+    } else {
+      payload.on = null;
     }
 
     try {
@@ -655,16 +674,18 @@ function planOneEntry({ iso, emp, plan, pres, punch, today, isWeek, isMenage, ge
   if (curHP === planHP && !isOut) return same;
   if (isPast && curHP) return kept("jour passé déjà rempli");
   const updates = { [`${base}/hP`]: planHP, [`${base}/off`]: false };
+  let clearMotif = false;
   if (curHA) {
     const lm = lateMinutes(planHP, curHA, id, iso) || 0;
     updates[`${base}/retard`] = lm > 0;
     updates[`${base}/retardMin`] = lm;
+    if (lm === 0) clearMotif = true;
     if (gerant && pu.hA && pu.__key) {
       updates[`punches/${iso}/${pu.__key}/retard`] = lm > 0;
       updates[`punches/${iso}/${pu.__key}/retardMin`] = lm;
     }
   }
-  return { status: "apply", reason: "", updates, replaced: isOut || !!curHP };
+  return { status: "apply", reason: "", updates, replaced: isOut || !!curHP, clearMotif };
 }
 
 /**
@@ -692,6 +713,7 @@ async function applyPlanEntries({ label, entries, isWeek, isMenage = false, note
   const updates = {};
   const applied = [];
   const kept = [];
+  const motifsToClear = [];
   let replaced = 0;
 
   entries.forEach(({ iso, emp, plan }) => {
@@ -708,6 +730,7 @@ async function applyPlanEntries({ label, entries, isWeek, isMenage = false, note
     if (res.status !== "apply") return;
     Object.assign(updates, res.updates);
     applied.push({ iso, emp, plan });
+    if (res.clearMotif) motifsToClear.push({ id, iso });
     if (res.replaced) replaced++;
   });
 
@@ -734,6 +757,9 @@ async function applyPlanEntries({ label, entries, isWeek, isMenage = false, note
   }
 
   await database.ref().update(updates);
+  if (motifsToClear.length) {
+    await Promise.all(motifsToClear.map(({ id, iso }) => removeEmployeeMotif(id, iso)));
+  }
   if (typeof rebuildMerged === "function") rebuildMerged();
   if (typeof render === "function") render();
   uiExportMsg(

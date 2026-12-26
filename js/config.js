@@ -73,7 +73,7 @@ const defaultHPTimes = ["06:00", "06:45", "07:00", "07:30", "09:00", "10:00", "1
 
 const DEFAULT_EQUIPE = [
   { nom: 'ALAOUI',     prenom: 'LAZIZ',     poste: 'SERVICE' },
-  { nom: 'BAJJOU',     prenom: 'NASSIM',    poste: 'BAR' },
+  { nom: 'BAJJOU',     prenom: 'NASSIM',    poste: 'BAR', dateDebut: '2026-07-01' },
   { nom: 'BELQASSE',   prenom: 'KHAOULA',   poste: 'CUISINE' },
   { nom: 'BENKHADA',   prenom: 'ABDESLAM',  poste: 'CAISSE' },
   { nom: 'BOUCHNAK',   prenom: 'NAOUAL',    poste: 'CUISINE' },

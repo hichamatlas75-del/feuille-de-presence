@@ -41,7 +41,7 @@ before(() => {
   const rootDir = path.resolve(__dirname, '..');
   vm.runInContext(fs.readFileSync(path.join(rootDir, 'js', 'config.js'), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(rootDir, 'js', 'schedules.js'), 'utf8'), ctx);
-  ctx.EQUIPE = ctx.DEFAULT_EQUIPE;
+  ctx.EQUIPE = vm.runInContext('DEFAULT_EQUIPE', ctx);
 });
 
 describe('1. Calcul des Retards et Sévérités (resolveEmployeeSchedule)', () => {
@@ -496,5 +496,24 @@ describe('8. Extraction des Horaires Spécifiques Google Sheet (Shifts Samedi/Di
     assert.equal(ctx.extractCustomHourFromSheetString('aziz (SAL1)', empAziz), null);
     assert.equal(ctx.extractCustomHourFromSheetString('-', empAziz), null);
     assert.equal(ctx.extractCustomHourFromSheetString('', empAziz), null);
+  });
+});
+
+describe('9. Validation BAJJOU NASSIM (BAR, début le 01/07/2026)', () => {
+
+  it('est présent dans DEFAULT_EQUIPE avec dateDebut=2026-07-01 et résout sa photo', () => {
+    const bajjou = ctx.EQUIPE.find(e => e.nom === 'BAJJOU' && e.prenom === 'NASSIM');
+    assert.ok(bajjou, 'BAJJOU NASSIM doit être présent dans DEFAULT_EQUIPE');
+    assert.equal(bajjou.poste, 'BAR');
+    assert.equal(bajjou.dateDebut, '2026-07-01');
+    assert.equal(ctx.getCollaboratorPhoto(bajjou), 'images/BAJJOU.jpeg');
+  });
+
+  it('est inactif avant le 01/07/2026 et actif à partir du 01/07/2026', () => {
+    const bajjou = ctx.EQUIPE.find(e => e.nom === 'BAJJOU' && e.prenom === 'NASSIM');
+    assert.equal(ctx.isEmployeeStartedOnDate(bajjou, '2026-06-30'), false);
+    assert.equal(ctx.resolveEmployeeSchedule(bajjou, '2026-06-30', {}).notStartedYet, true);
+    assert.equal(ctx.isEmployeeStartedOnDate(bajjou, '2026-07-01'), true);
+    assert.equal(ctx.resolveEmployeeSchedule(bajjou, '2026-07-01', {}).notStartedYet, false);
   });
 });

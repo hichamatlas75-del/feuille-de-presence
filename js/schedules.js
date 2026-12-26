@@ -107,13 +107,14 @@ function timeToMin(t){
   return h * 60 + m;
 }
 
-const getMarocDate = () =>
-  new Intl.DateTimeFormat('fr-CA', {
+function getMarocDate() {
+  return new Intl.DateTimeFormat('fr-CA', {
     timeZone: 'GMT',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
   }).format(new Date());
+}
 
 // ─── GESTION DE LA DATE D'AJOUT / DÉBUT DU COLLABORATEUR ───
 function normalizeDateISO(val) {
@@ -818,6 +819,7 @@ const PHOTO_MAP = {
   "QUASSIR_HICHAM": "images/QUASSIR_HICHAM.jpg",
   "EL_MOBARAKI_MOHAMED": "images/EL_MOBARAKI_MOHAMED.jpg",
   "JIRA_MOHAMED": "images/JIRA_MOHAMED.jpg",
+  "BAJJOU_NASSIM": "images/BAJJOU.jpeg",
   "BAJJOU": "images/BAJJOU.jpeg",
   "WALID": "images/WALID.jpg",
   "FOUZIA": "images/FOUZIA.jpg",
